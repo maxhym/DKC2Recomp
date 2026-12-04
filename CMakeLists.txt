@@ -150,7 +150,23 @@ if(DKC2_BUILD_SNESRECOMP)
     # SDL2 and recomp-ui are portable dependencies shared by the launcher and
     # the gameplay host on Windows, Linux, and macOS. Prefer a package config
     # (vcpkg/Homebrew commonly provide one), then accept a distribution module.
-    find_package(SDL2 CONFIG QUIET)
+    if(ANDROID)
+        # Android: SDL is built once for the APK (libSDL2.so beside the
+        # game's libmain.so); point DKC2_ANDROID_SDL2_DIR at a folder holding
+        # include/ and lib/<abi>/libSDL2.so.
+        set(DKC2_ANDROID_SDL2_DIR "" CACHE PATH
+            "Android: folder with SDL2 include/ and lib/<abi>/libSDL2.so")
+        if(NOT EXISTS "${DKC2_ANDROID_SDL2_DIR}/lib/${ANDROID_ABI}/libSDL2.so")
+            message(FATAL_ERROR
+                "DKC2_ANDROID_SDL2_DIR must hold lib/${ANDROID_ABI}/libSDL2.so")
+        endif()
+        add_library(SDL2::SDL2 SHARED IMPORTED)
+        set_target_properties(SDL2::SDL2 PROPERTIES
+            IMPORTED_LOCATION "${DKC2_ANDROID_SDL2_DIR}/lib/${ANDROID_ABI}/libSDL2.so"
+            INTERFACE_INCLUDE_DIRECTORIES "${DKC2_ANDROID_SDL2_DIR}/include")
+    else()
+        find_package(SDL2 CONFIG QUIET)
+    endif()
     if(NOT TARGET SDL2::SDL2)
         if(NOT DKC2_FETCH_SDL2)
             message(FATAL_ERROR
@@ -323,7 +339,13 @@ if(DKC2_BUILD_SNESRECOMP)
 
     # Cross-platform playable host. The established Win32 executable remains
     # available while this SDL2 host is validated on each native platform.
-    add_executable(dkc2_snesrecomp_sdl
+    if(ANDROID)
+        # SDL's Java activity loads the game as libmain.so.
+        add_library(dkc2_snesrecomp_sdl SHARED)
+    else()
+        add_executable(dkc2_snesrecomp_sdl)
+    endif()
+    target_sources(dkc2_snesrecomp_sdl PRIVATE
         ${SNESRECOMP_RUNNER_SOURCES}
         ${DKC2_SNESRECOMP_GEN_SOURCES}
         runner/dkc2_game.c
@@ -343,7 +365,6 @@ if(DKC2_BUILD_SNESRECOMP)
         runner/desktop_launcher.c
         runner/desktop_overlay.cpp
         runner/desktop_overlay_model.c
-        runner/desktop_present_sdl.c
         runner/desktop_vsync.c
         runner/desktop_rewind.c
         runner/desktop_viewport.c
@@ -351,6 +372,13 @@ if(DKC2_BUILD_SNESRECOMP)
         runner/desktop_audio_rate.c
         runner/sdl_main.c
         ${SNESRECOMP_ROOT}/runner/src/host_report.c)
+    if(ANDROID)
+        target_sources(dkc2_snesrecomp_sdl PRIVATE
+            runner/android_present.c
+            runner/android_touch.c)
+    else()
+        target_sources(dkc2_snesrecomp_sdl PRIVATE runner/desktop_present_sdl.c)
+    endif()
     if(APPLE)
         enable_language(OBJC)
         target_sources(dkc2_snesrecomp_sdl PRIVATE
@@ -389,13 +417,17 @@ if(DKC2_BUILD_SNESRECOMP)
     if(UNIX AND NOT APPLE)
         target_link_libraries(dkc2_snesrecomp_sdl PRIVATE m)
     endif()
-    if(UNIX)
+    if(ANDROID)
+        target_link_libraries(dkc2_snesrecomp_sdl PRIVATE GLESv2 log android)
+    elseif(UNIX)
         find_package(Threads REQUIRED)
         target_link_libraries(dkc2_snesrecomp_sdl PRIVATE Threads::Threads)
     endif()
     if(WIN32)
         set_target_properties(dkc2_snesrecomp_sdl PROPERTIES
             OUTPUT_NAME DKC2RecompSDL)
+    elseif(ANDROID)
+        set_target_properties(dkc2_snesrecomp_sdl PROPERTIES OUTPUT_NAME main)
     else()
         set_target_properties(dkc2_snesrecomp_sdl PROPERTIES
             OUTPUT_NAME DKC2Recomp)

@@ -258,7 +258,9 @@ extern "C" bool Dkc2DesktopOverlayInitSdl(Dkc2DesktopOverlay *overlay,
   if (!overlay || !window || !gl_context || !BeginContext(overlay))
     return false;
   const char *glsl_version =
-#if defined(__APPLE__)
+#if defined(__ANDROID__)
+      "#version 100";
+#elif defined(__APPLE__)
       "#version 120";
 #else
       "#version 130";
