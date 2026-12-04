@@ -29,6 +29,11 @@
 #include "macos_host.h"
 #endif
 
+#ifdef __ANDROID__
+#include "android_touch.h"
+#include <unistd.h>
+#endif
+
 #include "common_rtl.h"
 #include "host_report.h"
 #include "launcher.h"
@@ -118,6 +123,7 @@ typedef struct SdlHost {
   bool running;
   bool hidden;
   bool menu_chord_previous;
+  bool sram_enabled;
   Uint8 key_taps[SDL_NUM_SCANCODES];
   bool escaped_fullscreen;
 #ifdef _WIN32
@@ -248,6 +254,25 @@ static void RefreshControllers(SdlHost *host) {
 static void PumpEvents(SdlHost *host) {
   SDL_Event event;
   while (SDL_PollEvent(&event)) {
+#ifdef __ANDROID__
+    /* The phone may close a backgrounded app without warning: keep the
+     * cartridge save on disk before that can happen. */
+    if (event.type == SDL_APP_WILLENTERBACKGROUND ||
+        event.type == SDL_APP_TERMINATING) {
+      if (host->sram_enabled) RtlWriteSram();
+      continue;
+    }
+    /* Android's back button opens and closes the in-game menu. */
+    if (event.type == SDL_KEYDOWN && event.key.repeat == 0 &&
+        event.key.keysym.scancode == SDL_SCANCODE_AC_BACK) {
+      Dkc2DesktopOverlayToggle(host->overlay);
+      continue;
+    }
+    if (event.type == SDL_CONTROLLERBUTTONDOWN) SnesTouchSetVisible(false);
+    if (!Dkc2DesktopOverlayIsOpen(host->overlay) &&
+        SnesTouchHandleEvent(&event))
+      continue;
+#endif
     if (event.type == SDL_KEYDOWN && event.key.repeat == 0 &&
         event.key.keysym.scancode == SDL_SCANCODE_ESCAPE &&
         Dkc2DesktopEscapeExitsFullscreen(
@@ -383,6 +408,14 @@ static SdlControls ReadControlsImpl(SdlHost *host) {
       host->assist_key_bind, host->assist_pad_bind, IsSdlScancodePressed,
       host, gamepads, gamepad_count, 30);
   uint32_t menu_buttons = gamepad_count ? gamepads[0].buttons : 0;
+#ifdef __ANDROID__
+  /* The touch pad plays as player 1; Select + Start opens the menu as the
+   * Back + Start chord does on a controller. */
+  uint32_t touch = SnesTouchButtons() & 0xFFFu;
+  controls.controller |= touch;
+  if ((touch & 0xCu) == 0xCu)
+    menu_buttons |= kDkc2GamepadStart | kDkc2GamepadBack;
+#endif
   Dkc2DesktopOverlaySetGamepad(
       host->overlay, gamepad_count ? &gamepads[0] : NULL);
   uint32_t menu_input = Dkc2UpdateMenuChord(menu_buttons, &host->menu_chord_previous);
@@ -839,6 +872,7 @@ static int RunGame(const char *rom_path,
     if (EnsureSaveDirectory()) RtlReadSram();
     else sram_enabled = false;
   }
+  host.sram_enabled = sram_enabled;
   if (!Dkc2DesktopColorFilterInit(&host.color_filter, screen_filter)) {
     free(rom);
     ShowError("Unable to initialize the selected screen-color filter");
@@ -1566,6 +1600,63 @@ static int RunGame(const char *rom_path,
   return completed ? 0 : 5;
 }
 
+#ifdef __ANDROID__
+/* Copies a file out of the APK's assets unless the same size is already
+ * there (a new app brings a new file). Returns false only on a failed copy;
+ * *found tells whether the APK holds the asset. */
+static bool AndroidCopyAsset(const char *asset, const char *dest, bool *found) {
+  *found = false;
+  SDL_RWops *in = SDL_RWFromFile(asset, "rb");
+  if (!in) return true;
+  *found = true;
+  Sint64 size = SDL_RWsize(in);
+  SDL_RWops *existing = SDL_RWFromFile(dest, "rb");
+  if (existing) {
+    Sint64 have = SDL_RWsize(existing);
+    SDL_RWclose(existing);
+    if (have == size && size > 0) {
+      SDL_RWclose(in);
+      return true;
+    }
+  }
+  char partial[kPathCapacity];
+  (void)snprintf(partial, sizeof partial, "%s.part", dest);
+  SDL_RWops *out = SDL_RWFromFile(partial, "wb");
+  bool ok = out != NULL;
+  uint8_t buffer[65536];
+  size_t read;
+  while (ok && (read = SDL_RWread(in, buffer, 1, sizeof buffer)) > 0)
+    ok = SDL_RWwrite(out, buffer, 1, read) == read;
+  SDL_RWclose(in);
+  if (out) ok = SDL_RWclose(out) == 0 && ok;
+  ok = ok && rename(partial, dest) == 0;
+  if (!ok) SDL_Log("DKC2: could not copy %s out of the APK", asset);
+  return ok;
+}
+
+/* Runs from the app's private folder (saves, settings, diagnostics) with the
+ * ROM and the HD character pack the APK was built with. */
+static bool AndroidPrepare(char *rom_path, size_t capacity) {
+  const char *home = SDL_AndroidGetInternalStoragePath();
+  if (!home || chdir(home) != 0) {
+    SDL_Log("DKC2: no private storage folder: %s", SDL_GetError());
+    return false;
+  }
+  (void)snprintf(rom_path, capacity, "%s/rom.sfc", home);
+  bool found = false;
+  if (!AndroidCopyAsset("rom.sfc", rom_path, &found)) return false;
+  if (!found) {
+    SDL_Log("DKC2: the APK holds no ROM");
+    return false;
+  }
+  (void)mkdir("mods", 0700);
+  if (!AndroidCopyAsset("kong-hd.dkc2hd", "mods/kong-hd.dkc2hd", &found))
+    return false;
+  if (!found) (void)remove("mods/kong-hd.dkc2hd");
+  return true;
+}
+#endif
+
 int main(int argc, char **argv) {
   SDL_SetMainReady();
   bool force_launcher = false;
@@ -1593,6 +1684,8 @@ int main(int argc, char **argv) {
     return 2;
   }
   Dkc2LauncherSetAssetsPath(assets_path);
+#elif defined(__ANDROID__)
+  if (!AndroidPrepare(rom_path, sizeof rom_path)) return 2;
 #else
   (void)snesrecomp_anchor_to_exe_dir();
 #endif
@@ -1606,6 +1699,10 @@ int main(int argc, char **argv) {
     (void)Dkc2LauncherReadRomCache(rom_path, sizeof rom_path);
   bool suppress_launcher = EnvironmentEnabled("SNESRECOMP_NO_LAUNCHER") ||
                            EnvironmentEnabled("DKC2_DESKTOP_TEST_HIDDEN");
+#ifdef __ANDROID__
+  /* The APK carries its ROM and its settings: no launcher on the phone. */
+  suppress_launcher = true;
+#endif
   bool show_launcher = !suppress_launcher &&
       (force_launcher || !settings.skip_launcher || !rom_path[0]);
   if (show_launcher) {
@@ -1626,3 +1723,12 @@ int main(int argc, char **argv) {
   (void)Dkc2LauncherSettingsSave(&settings);
   return result;
 }
+
+#ifdef __ANDROID__
+/* SDL's Java activity calls SDL_main in libmain.so. The process outlives
+ * the activity, so leave it whole rather than reuse half-torn-down state. */
+__attribute__((visibility("default"))) int SDL_main(int argc, char *argv[]) {
+  int result = main(argc, argv);
+  exit(result);
+}
+#endif
